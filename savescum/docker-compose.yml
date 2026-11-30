@@ -1,0 +1,68 @@
+name: nats-jetstream-hunt
+
+services:
+  nats1:
+    build:
+      context: ./nats
+      dockerfile: Dockerfile
+    command: ["-c", "/etc/nats/nats1.conf"]
+    volumes:
+      - nats1_data:/data
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+
+  nats2:
+    build:
+      context: ./nats
+      dockerfile: Dockerfile
+    command: ["-c", "/etc/nats/nats2.conf"]
+    depends_on:
+      nats1:
+        condition: service_started
+    volumes:
+      - nats2_data:/data
+
+  nats3:
+    build:
+      context: ./nats
+      dockerfile: Dockerfile
+    command: ["-c", "/etc/nats/nats3.conf"]
+    depends_on:
+      nats1:
+        condition: service_started
+    volumes:
+      - nats3_data:/data
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      NATS_NODES: "nats1:4222,nats2:4222,nats3:4222"
+      NATS_HTTP_NODES: "http://nats1:8222,http://nats2:8222,http://nats3:8222"
+    depends_on:
+      nats1:
+        condition: service_started
+      nats2:
+        condition: service_started
+      nats3:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "200"
+      savescum.faults.min_interval_ms: "300"
+      savescum.faults.max_interval_ms: "900"
+      savescum.faults.restart_delay_ms: "200"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.swarm: "true"
+
+volumes:
+  nats1_data: {}
+  nats2_data: {}
+  nats3_data: {}
