@@ -188,9 +188,9 @@ class SimpleNatsClient {
     subject: string,
     payload: string | Buffer,
     headers?: Array<[string, string]>,
-    timeoutMs = 1200
+    timeoutMs = 500
   ): Promise<NatsReply> {
-    const ok = await this.ensureConnected(Math.min(timeoutMs, 800));
+    const ok = await this.ensureConnected(Math.min(timeoutMs, 400));
     if (!ok || !this.sock || this.sock.destroyed) {
       return { ok: false, headers: "", payload: Buffer.alloc(0), json: null };
     }
@@ -200,6 +200,8 @@ class SimpleNatsClient {
     return new Promise<NatsReply>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(reply);
+        // Close stale/half-open socket so the next call reconnects cleanly after partition/kill/power_loss
+        this.closeSocket();
         resolve({ ok: false, headers: "", payload: Buffer.alloc(0), json: null });
       }, timeoutMs);
       this.pending.set(reply, { resolve, timer });
@@ -326,6 +328,14 @@ await createStream("CHURN", {
   retention: "limits",
   discard: "old",
 });
+await createStream("DEL_TEST", {
+  name: "DEL_TEST",
+  subjects: ["del.>"],
+  storage: "file",
+  num_replicas: 3,
+  retention: "limits",
+  discard: "old",
+});
 
 sdk.setupComplete();
 await sdk.flush();
@@ -336,6 +346,10 @@ const ackedBySeq = new Map<number, { msgId: string; payload: string; node: strin
 const ackedByMsgId = new Map<string, { seq: number; payload: string }>();
 let highestAckedSeq = 0;
 let pubCounter = 0;
+
+// Clean delete-once messages in DEL_TEST
+const liveDelSeqs: number[] = [];
+const deletedDelSeqs = new Set<number>();
 
 // Clean monotonic KV keys per worker
 interface KvTracker {
@@ -558,9 +572,43 @@ async function opChurnWrite(): Promise<void> {
   // Large writes into bounded CHURN stream to force filestore block rotation + Raft compaction
   const client = pickClient();
   const payload = "C".repeat(8192);
-  const r = await client.request("churn.blob", payload, undefined, 800);
+  const r = await client.request("churn.blob", payload, undefined, 500);
   if (r.ok && r.json && !r.json.error) {
     sdk.reachable("churn_pub_acked");
+  }
+}
+
+async function opDeleteLifecycle(): Promise<void> {
+  const client = pickClient();
+  const shouldDelete = liveDelSeqs.length > 0 && sdk.randomInt(2) === 0;
+  if (!shouldDelete) {
+    const r = await client.request("del.item", "D".repeat(512), undefined, 600);
+    if (r.ok && r.json && !r.json.error && typeof r.json.seq === "number") {
+      liveDelSeqs.push(r.json.seq as number);
+      sdk.reachable("del_msg_created");
+    }
+  } else {
+    const idx = sdk.randomInt(liveDelSeqs.length);
+    const seq = liveDelSeqs[idx];
+    liveDelSeqs.splice(idx, 1);
+    const r = await client.request(
+      "$JS.API.STREAM.MSG.DELETE.DEL_TEST",
+      JSON.stringify({ seq, no_erase: false }),
+      undefined,
+      600
+    );
+    if (r.ok && r.json && r.json.success === true) {
+      deletedDelSeqs.add(seq);
+      sdk.reachable("del_msg_deleted");
+    }
+  }
+}
+
+async function opStepdown(): Promise<void> {
+  const stream = sdk.randomChoice(["DURABLE", "KV_TEST", "DEL_TEST"]);
+  const r = await pickClient().request(`$JS.API.STREAM.LEADER.STEPDOWN.${stream}`, "", undefined, 500);
+  if (r.ok && r.json && r.json.success === true) {
+    sdk.reachable("leader_stepdown_ok");
   }
 }
 
@@ -723,25 +771,61 @@ async function opVerify(): Promise<void> {
       }
     }
   }
+  // 4. Verify deleted DEL_TEST messages stay deleted (quorum-confirmed)
+  if (deletedDelSeqs.size > 0) {
+    const seqs = Array.from(deletedDelSeqs);
+    const seq = seqs[sdk.randomInt(seqs.length)];
+    const r = await client.request(
+      "$JS.API.STREAM.MSG.GET.DEL_TEST",
+      JSON.stringify({ seq }),
+      undefined,
+      600
+    );
+    if (r.ok && r.json && !r.json.error && r.json.message) {
+      // Confirm via quorum barrier publish to DEL_TEST so stale leader cannot cause false positive
+      const b = await pickClient().request("del.barrier", "ok", undefined, 700);
+      if (b.ok && b.json && !b.json.error) {
+        const r2 = await pickClient().request(
+          "$JS.API.STREAM.MSG.GET.DEL_TEST",
+          JSON.stringify({ seq }),
+          undefined,
+          600
+        );
+        const resurrected = Boolean(r2.ok && r2.json && !r2.json.error && r2.json.message);
+        sdk.always("js_deleted_msg_stays_deleted", !resurrected, `seq=${seq}`);
+        if (resurrected) {
+          console.error(`DEFECT js_deleted_msg_stays_deleted DEL_TEST seq=${seq} resurrected!`);
+          await dumpDiag(`del_resurrect_${seq}`);
+          await sdk.flush();
+        }
+      }
+    } else if (r.ok && (r.json?.error as Record<string, unknown> | undefined)?.err_code === 10037) {
+      sdk.always("js_deleted_msg_stays_deleted", true);
+    }
+  }
 }
 
 async function workerLoop(workerId: number): Promise<void> {
   while (true) {
     const roll = sdk.randomInt(100);
-    if (roll < 30) {
+    if (roll < 28) {
       await opDurablePublish(workerId);
-    } else if (roll < 44) {
+    } else if (roll < 40) {
       await opDedupRetry();
-    } else if (roll < 64) {
+    } else if (roll < 58) {
       await opKvUpdate(workerId);
-    } else if (roll < 72) {
+    } else if (roll < 66) {
       await opKvCasRace();
+    } else if (roll < 74) {
+      await opDeleteLifecycle();
     } else if (roll < 82) {
       await opChurnWrite();
+    } else if (roll < 86) {
+      await opStepdown();
     } else {
       await opVerify();
     }
-    await Bun.sleep(sdk.randomInt(15) + 5);
+    await Bun.sleep(sdk.randomInt(8) + 2);
   }
 }
 

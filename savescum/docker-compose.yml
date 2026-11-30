@@ -53,9 +53,9 @@ services:
       savescum.setup_complete: manual
       savescum.faults.target: "false"
       savescum.faults.initial_delay_ms: "200"
-      savescum.faults.min_interval_ms: "300"
-      savescum.faults.max_interval_ms: "900"
-      savescum.faults.restart_delay_ms: "200"
+      savescum.faults.min_interval_ms: "500"
+      savescum.faults.max_interval_ms: "1400"
+      savescum.faults.restart_delay_ms: "150"
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"
