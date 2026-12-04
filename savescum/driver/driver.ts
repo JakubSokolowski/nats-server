@@ -337,9 +337,10 @@ await createStream("DEL_TEST", {
   discard: "old",
 });
 
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting NATS JetStream 3-node workload");
+console.log(`driver: setup_complete sent, starting NATS JetStream 3-node ${prepared.engine} workload`);
 
 // Confirmed durable stream messages: seq -> { msgId, payload, node }
 const ackedBySeq = new Map<number, { msgId: string; payload: string; node: string }>();
@@ -805,32 +806,118 @@ async function opVerify(): Promise<void> {
   }
 }
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "durable_publish",
+  "dedup_retry",
+  "kv_updates",
+  "kv_cas_race",
+  "delete_lifecycle",
+  "churn_write",
+  "stepdown",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   while (true) {
-    const roll = sdk.randomInt(100);
-    if (roll < 28) {
-      await opDurablePublish(workerId);
-    } else if (roll < 40) {
-      await opDedupRetry();
-    } else if (roll < 58) {
-      await opKvUpdate(workerId);
-    } else if (roll < 66) {
-      await opKvCasRace();
-    } else if (roll < 74) {
-      await opDeleteLifecycle();
-    } else if (roll < 82) {
-      await opChurnWrite();
-    } else if (roll < 86) {
-      await opStepdown();
-    } else {
-      await opVerify();
-    }
+    const weighted: Array<readonly [number, () => Promise<void>]> = [];
+    if (enabled.durable_publish) weighted.push([28, () => opDurablePublish(workerId)]);
+    if (enabled.dedup_retry) weighted.push([12, () => opDedupRetry()]);
+    if (enabled.kv_updates) weighted.push([18, () => opKvUpdate(workerId)]);
+    if (enabled.kv_cas_race) weighted.push([8, () => opKvCasRace()]);
+    if (enabled.delete_lifecycle) weighted.push([8, () => opDeleteLifecycle()]);
+    if (enabled.churn_write) weighted.push([8, () => opChurnWrite()]);
+    if (enabled.stepdown) weighted.push([4, () => opStepdown()]);
+    weighted.push([14, () => opVerify()]);
+    const action = sdk.drawWeighted(weighted);
+    await action();
     await Bun.sleep(sdk.randomInt(8) + 2);
   }
 }
 
-const workers: Promise<void>[] = [];
-for (let w = 1; w <= WORKER_COUNT; w++) {
-  workers.push(workerLoop(w));
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn = Object.fromEntries(
+    WORKLOAD_FEATURES.map((f) => [f, true])
+  ) as Record<WorkloadFeature, boolean>;
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, allOn))
+  );
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 2,
+    allOnProbability: 0.15,
+    probabilities: { durable_publish: 0.7 },
+  });
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, features))
+  );
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      durable_publish: {
+        weight: 3,
+        apply: async (ctx, s) => {
+          await opDurablePublish(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      dedup_retry: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opDedupRetry();
+          s.step += 1;
+        },
+      },
+      kv_updates: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opKvUpdate(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      kv_cas_race: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opKvCasRace();
+          s.step += 1;
+        },
+      },
+      delete_lifecycle: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opDeleteLifecycle();
+          s.step += 1;
+        },
+      },
+      churn_write: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opChurnWrite();
+          s.step += 1;
+        },
+      },
+      stepdown: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opStepdown();
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      verify: {
+        pauseFaults: true,
+        check: async () => {
+          await opVerify();
+        },
+      },
+    },
+  });
 }
-await Promise.all(workers);
