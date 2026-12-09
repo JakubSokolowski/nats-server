@@ -1,4 +1,4 @@
-FROM nats:2.12-alpine
+FROM nats:2.15-alpine
 
 COPY nats1.conf /etc/nats/nats1.conf
 COPY nats2.conf /etc/nats/nats2.conf
