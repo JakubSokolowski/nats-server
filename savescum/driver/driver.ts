@@ -258,7 +258,7 @@ async function waitForClusterReady(): Promise<void> {
       }
     }
     if (healthy === NATS_HTTP_NODES.length) {
-      console.log(`driver: 3-node JetStream cluster healthy attempt=${attempt}`);
+      console.log(`driver: ${NATS_NODES.length}-node JetStream cluster healthy attempt=${attempt}`);
       return;
     }
     await Bun.sleep(100);
@@ -340,7 +340,7 @@ await createStream("DEL_TEST", {
 const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log(`driver: setup_complete sent, starting NATS JetStream 3-node ${prepared.engine} workload`);
+console.log(`driver: setup_complete sent, starting NATS JetStream ${NATS_NODES.length}-node ${prepared.engine} workload`);
 
 // Confirmed durable stream messages: seq -> { msgId, payload, node }
 const ackedBySeq = new Map<number, { msgId: string; payload: string; node: string }>();
@@ -613,6 +613,119 @@ async function opStepdown(): Promise<void> {
   }
 }
 
+let peerChurnBusy = false;
+
+// Generic JetStream cluster membership churn: stream replica peer removal,
+// replica-factor scaling (3 <-> 5), and meta-server removal + wipeRestart rejoin.
+async function opPeerChurn(): Promise<void> {
+  if (peerChurnBusy || NATS_NODES.length < 5) return;
+  peerChurnBusy = true;
+  try {
+    const mode = sdk.randomInt(3);
+
+    if (mode === 0) {
+      // Remove one current non-leader replica from DURABLE or KV_TEST so JetStream moves it
+      const stream = sdk.randomChoice(["DURABLE", "KV_TEST"]);
+      const info = await pickClient().request(`$JS.API.STREAM.INFO.${stream}`, "", undefined, 1000);
+      if (!info.ok || !info.json || info.json.error) return;
+      const cluster = info.json.cluster as
+        | { leader?: string; replicas?: Array<{ name?: string; current?: boolean; offline?: boolean }> }
+        | undefined;
+      const currentReplicas = (cluster?.replicas ?? []).filter(
+        (rep) => rep.name && rep.current === true && rep.offline !== true
+      );
+      if (currentReplicas.length < 2) return;
+      const victim = sdk.randomChoice(currentReplicas);
+      const rem = await pickClient().request(
+        `$JS.API.STREAM.PEER.REMOVE.${stream}`,
+        JSON.stringify({ peer: victim.name }),
+        undefined,
+        1500
+      );
+      if (rem.ok && rem.json && rem.json.success === true) {
+        sdk.reachable("js_stream_peer_removed");
+        sdk.explore("js_peer_churn", `stream_${stream}_rm_${victim.name}`);
+      }
+      return;
+    }
+
+    // Query meta-cluster state across HTTP endpoints
+    let metaLeader = "";
+    let clusterSize = 0;
+    const onlinePeers: string[] = [];
+    for (let i = 0; i < NATS_HTTP_NODES.length; i++) {
+      const jsz = await httpJson(`${NATS_HTTP_NODES[i]}/jsz`, 500);
+      if (!jsz) continue;
+      const meta = jsz.meta_cluster as
+        | { leader?: string; cluster_size?: number; replicas?: Array<{ name?: string; current?: boolean }> }
+        | undefined;
+      if (meta && String(meta.leader ?? "").length > 0) {
+        metaLeader = String(meta.leader);
+        clusterSize = Math.max(clusterSize, Number(meta.cluster_size ?? 0));
+      }
+      const svcName = NATS_NODES[i].split(":")[0];
+      onlinePeers.push(svcName);
+    }
+
+    if (!metaLeader || clusterSize < 4 || onlinePeers.length < 4) return;
+
+    if (mode === 1 && clusterSize >= 5 && onlinePeers.length >= 5) {
+      // Toggle DURABLE num_replicas between 3 and 5 (standard JetStream scaling)
+      const info = await pickClient().request("$JS.API.STREAM.INFO.DURABLE", "", undefined, 1000);
+      if (!info.ok || !info.json || info.json.error || !info.json.config) return;
+      const cfg = { ...(info.json.config as Record<string, unknown>) };
+      const curReplicas = Number(cfg.num_replicas ?? 3);
+      const nextReplicas = curReplicas === 3 ? 5 : 3;
+      cfg.num_replicas = nextReplicas;
+      const upd = await pickClient().request(
+        "$JS.API.STREAM.UPDATE.DURABLE",
+        JSON.stringify(cfg),
+        undefined,
+        1500
+      );
+      if (upd.ok && upd.json && !upd.json.error) {
+        sdk.reachable("js_stream_scaled");
+        sdk.explore("js_peer_churn", `scale_durable_${nextReplicas}`);
+      }
+      return;
+    }
+
+    // mode === 2 (or fallback): remove a non-leader server from the meta-cluster and wipeRestart it clean
+    const candidates = onlinePeers.filter((s) => s !== metaLeader);
+    if (candidates.length < 3) return;
+    const victim = sdk.randomChoice(candidates);
+    const rem = await pickClient().request(
+      "$JS.API.SERVER.REMOVE",
+      JSON.stringify({ peer: victim }),
+      undefined,
+      1500
+    );
+    if (rem.ok && rem.json && rem.json.success === true) {
+      sdk.reachable("js_server_removed");
+      sdk.explore("js_peer_churn", `server_rm_${victim}`);
+      await Bun.sleep(150);
+      const wiped = await sdk.wipeRestart(victim);
+      sdk.always("js_wipe_restart_ok", wiped, `service=${victim}`);
+      if (wiped) {
+        sdk.reachable("js_wipe_restart_ok");
+        // Wait briefly for the freshly wiped node to boot & rejoin the JetStream cluster
+        const httpUrl = `http://${victim}:8222`;
+        for (let attempt = 0; attempt < 25; attempt++) {
+          await Bun.sleep(100);
+          const jsz = await httpJson(`${httpUrl}/jsz`, 400);
+          const meta = jsz?.meta_cluster as { leader?: string } | undefined;
+          if (meta && String(meta.leader ?? "").length > 0) {
+            sdk.reachable("js_wipe_rejoined");
+            break;
+          }
+        }
+      }
+    }
+  } finally {
+    peerChurnBusy = false;
+  }
+}
+
 async function opVerify(): Promise<void> {
   const client = pickClient();
 
@@ -840,6 +953,7 @@ const WORKLOAD_FEATURES = [
   "delete_lifecycle",
   "churn_write",
   "stepdown",
+  "peer_churn",
 ] as const;
 type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
 
@@ -849,13 +963,14 @@ async function workerLoop(
 ): Promise<void> {
   while (true) {
     const weighted: Array<readonly [number, () => Promise<void>]> = [];
-    if (enabled.durable_publish) weighted.push([28, () => opDurablePublish(workerId)]);
-    if (enabled.dedup_retry) weighted.push([12, () => opDedupRetry()]);
-    if (enabled.kv_updates) weighted.push([18, () => opKvUpdate(workerId)]);
-    if (enabled.kv_cas_race) weighted.push([8, () => opKvCasRace()]);
-    if (enabled.delete_lifecycle) weighted.push([8, () => opDeleteLifecycle()]);
+    if (enabled.durable_publish) weighted.push([26, () => opDurablePublish(workerId)]);
+    if (enabled.dedup_retry) weighted.push([11, () => opDedupRetry()]);
+    if (enabled.kv_updates) weighted.push([17, () => opKvUpdate(workerId)]);
+    if (enabled.kv_cas_race) weighted.push([7, () => opKvCasRace()]);
+    if (enabled.delete_lifecycle) weighted.push([7, () => opDeleteLifecycle()]);
     if (enabled.churn_write) weighted.push([8, () => opChurnWrite()]);
     if (enabled.stepdown) weighted.push([4, () => opStepdown()]);
+    if (enabled.peer_churn) weighted.push([6, () => opPeerChurn()]);
     weighted.push([14, () => opVerify()]);
     const action = sdk.drawWeighted(weighted);
     await action();
@@ -933,6 +1048,13 @@ if (prepared.engine === "legacy") {
         weight: 1,
         apply: async (_ctx, s) => {
           await opStepdown();
+          s.step += 1;
+        },
+      },
+      peer_churn: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opPeerChurn();
           s.step += 1;
         },
       },

@@ -34,19 +34,45 @@ services:
     volumes:
       - nats3_data:/data
 
+  nats4:
+    build:
+      context: ..
+      dockerfile: savescum/nats/Dockerfile
+    command: ["-c", "/etc/nats/nats4.conf"]
+    depends_on:
+      nats1:
+        condition: service_started
+    volumes:
+      - nats4_data:/data
+
+  nats5:
+    build:
+      context: ..
+      dockerfile: savescum/nats/Dockerfile
+    command: ["-c", "/etc/nats/nats5.conf"]
+    depends_on:
+      nats1:
+        condition: service_started
+    volumes:
+      - nats5_data:/data
+
   driver:
     build:
       context: ./driver
       dockerfile: Dockerfile
     environment:
-      NATS_NODES: "nats1:4222,nats2:4222,nats3:4222"
-      NATS_HTTP_NODES: "http://nats1:8222,http://nats2:8222,http://nats3:8222"
+      NATS_NODES: "nats1:4222,nats2:4222,nats3:4222,nats4:4222,nats5:4222"
+      NATS_HTTP_NODES: "http://nats1:8222,http://nats2:8222,http://nats3:8222,http://nats4:8222,http://nats5:8222"
     depends_on:
       nats1:
         condition: service_started
       nats2:
         condition: service_started
       nats3:
+        condition: service_started
+      nats4:
+        condition: service_started
+      nats5:
         condition: service_started
     labels:
       savescum.role: driver
@@ -59,10 +85,12 @@ services:
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"
-      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.power_loss_volume_mib: "48"
       savescum.faults.swarm: "true"
 
 volumes:
   nats1_data: {}
   nats2_data: {}
   nats3_data: {}
+  nats4_data: {}
+  nats5_data: {}
