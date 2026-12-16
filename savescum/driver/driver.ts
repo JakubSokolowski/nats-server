@@ -37,13 +37,15 @@ class SimpleNatsClient {
     string,
     { resolve: (r: NatsReply) => void; timer: ReturnType<typeof setTimeout> }
   >();
+  private auth?: { user: string; pass: string };
 
-  constructor(addr: string, id: number) {
+  constructor(addr: string, id: number, auth?: { user: string; pass: string }) {
     this.addr = addr;
     const [host, portStr] = addr.split(":");
     this.host = host;
     this.port = Number(portStr ?? "4222");
     this.inboxPrefix = `_INBOX.sc${id}_${Math.floor(Math.random() * 1e9)}`;
+    this.auth = auth;
   }
 
   private failAllPending(): void {
@@ -101,13 +103,18 @@ class SimpleNatsClient {
         this.processBuffer((type) => {
           if (type === "INFO" && !sawInfo) {
             sawInfo = true;
-            const connectJson = JSON.stringify({
+            const connectObj: Record<string, unknown> = {
               verbose: false,
               pedantic: false,
               headers: true,
               no_responders: true,
               protocol: 1,
-            });
+            };
+            if (this.auth) {
+              connectObj.user = this.auth.user;
+              connectObj.pass = this.auth.pass;
+            }
+            const connectJson = JSON.stringify(connectObj);
             sock.write(`CONNECT ${connectJson}\r\nSUB ${this.inboxPrefix}.* 1\r\nPING\r\n`);
           } else if (type === "PONG" && !settled) {
             this.connected = true;
@@ -232,6 +239,12 @@ class SimpleNatsClient {
 }
 
 const clients = NATS_NODES.map((addr, idx) => new SimpleNatsClient(addr, idx + 1));
+const sysClients = NATS_NODES.map(
+  (addr, idx) => new SimpleNatsClient(addr, 100 + idx + 1, { user: "admin", pass: "admin" })
+);
+function pickSysClient(): SimpleNatsClient {
+  return sdk.randomChoice(sysClients);
+}
 
 async function httpJson(url: string, timeoutMs = 600): Promise<Record<string, unknown> | null> {
   try {
@@ -694,9 +707,9 @@ async function opPeerChurn(): Promise<void> {
     const candidates = onlinePeers.filter((s) => s !== metaLeader);
     if (candidates.length < 3) return;
     const victim = sdk.randomChoice(candidates);
-    const rem = await pickClient().request(
+    const rem = await pickSysClient().request(
       "$JS.API.SERVER.REMOVE",
-      JSON.stringify({ peer: victim }),
+      JSON.stringify({ server: victim }),
       undefined,
       1500
     );
