@@ -709,7 +709,7 @@ async function opPeerChurn(): Promise<void> {
     const victim = sdk.randomChoice(candidates);
     const rem = await pickSysClient().request(
       "$JS.API.SERVER.REMOVE",
-      JSON.stringify({ server: victim }),
+      JSON.stringify({ peer: victim }),
       undefined,
       1500
     );
