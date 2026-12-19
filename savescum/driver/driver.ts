@@ -1,5 +1,5 @@
 import * as net from "node:net";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const NATS_NODES = (process.env.NATS_NODES ?? "nats1:4222,nats2:4222,nats3:4222")
   .split(",")
