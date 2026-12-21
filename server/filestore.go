@@ -243,6 +243,7 @@ type msgBlock struct {
 	nonce       []byte
 	mfn         string
 	mfd         *os.File
+	syncedWp    int64            // Highest byte offset confirmed synced to disk on mfn.
 	cmp         StoreCompression // Effective compression at the time of loading the block
 	liwsz       int64
 	index       uint32
@@ -1396,6 +1397,17 @@ func (fs *fileStore) recoverMsgBlock(index uint32) (*msgBlock, error) {
 		return nil, err
 	}
 
+	// Ensure any dirty page-cache bytes left by an ungraceful process exit are
+	// durably persisted before we trust the block's contents on recovery.
+	if fs.syncAlways.Load() || fs.syncOnFlush.Load() {
+		mb.mu.Lock()
+		err = mb.syncFileOnRecover()
+		mb.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Read our index file. Use this as source of truth if possible.
 	// This not applicable in >= 2.10 servers. Here for upgrade paths from < 2.10.
 	if err := mb.readIndexInfo(); err == nil {
@@ -1832,6 +1844,7 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 		if err = fd.Sync(); err != nil {
 			return err
 		}
+		mb.syncedWp = int64(index)
 		return nil
 	}
 
@@ -2391,6 +2404,27 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 		return errCorruptState
 	}
 
+	// Flush any dirty page-cache bytes from prior process crashes before trusting
+	// recovered blocks, and initialize each block's confirmed synced offset.
+	if fs.syncAlways.Load() || fs.syncOnFlush.Load() {
+		for _, mb := range fs.blks {
+			mb.mu.Lock()
+			err := mb.syncFileOnRecover()
+			mb.mu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		if canFsyncDirectories {
+			fs.dios.acquire()
+			err := syncDir(mdir)
+			fs.dios.release()
+			if err != nil {
+				return err
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -2889,6 +2923,15 @@ func (fs *fileStore) recoverMsgs() error {
 			if shouldRemove {
 				os.Remove(fn)
 			}
+		}
+	}
+
+	if (fs.syncAlways.Load() || fs.syncOnFlush.Load()) && canFsyncDirectories {
+		fs.dios.acquire()
+		err := syncDir(mdir)
+		fs.dios.release()
+		if err != nil {
+			return err
 		}
 	}
 
@@ -7205,6 +7248,7 @@ func (mb *msgBlock) truncate(tseq uint64, ts int64) (nmsgs, nbytes uint64, err e
 		if err = mb.mfd.Sync(); err != nil {
 			return 0, 0, err
 		}
+		mb.syncedWp = eof
 		// Update our checksum.
 		var lchk [8]byte
 		if _, err = mb.mfd.ReadAt(lchk[:], eof-8); err != nil {
@@ -8383,14 +8427,23 @@ func (mb *msgBlock) atomicOverwriteFile(buf []byte, allowCompress bool) error {
 	if err := os.Rename(tmpFN, origFN); err != nil {
 		return fmt.Errorf("failed to move temporary file into place: %w", err)
 	}
+	if (mb.fs.syncAlways.Load() || mb.fs.syncOnFlush.Load()) && canFsyncDirectories {
+		mb.fs.dios.acquire()
+		err := syncDir(filepath.Dir(origFN))
+		mb.fs.dios.release()
+		if err != nil {
+			return err
+		}
+	}
 
 	// Since the message block might be retained in memory, make sure the
 	// compression algorithm is up-to-date, since this will be needed when
 	// compacting or truncating.
 	mb.cmp = alg
 
-	// Also update rbytes
+	// Also update rbytes and syncedWp since tmpFD was synced prior to rename.
 	mb.rbytes = uint64(len(buf))
+	mb.syncedWp = int64(len(buf))
 
 	return nil
 }
@@ -8467,14 +8520,37 @@ func (mb *msgBlock) ensureRawBytesLoaded() error {
 }
 
 // Lock should be held.
-func (mb *msgBlock) syncFile() error {
+// syncFileOnRecover flushes any pre-crash dirty pages to disk and initializes syncedWp
+// without truncating on error.
+func (mb *msgBlock) syncFileOnRecover() error {
 	mb.fs.dios.acquire()
 	defer mb.fs.dios.release()
+	fd, err := os.OpenFile(mb.mfn, os.O_RDWR, defaultFilePerms)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err := fd.Sync(); err != nil {
+		_ = fd.Close()
+		return err
+	}
+	if fi, err := fd.Stat(); err == nil {
+		mb.syncedWp = fi.Size()
+	}
+	return fd.Close()
+}
+
+// Lock should be held.
+func (mb *msgBlock) syncFile() error {
+	mb.fs.dios.acquire()
 	fd, didOpen := mb.mfd, false
 	if fd == nil {
 		var err error
 		fd, err = os.OpenFile(mb.mfn, os.O_RDWR, defaultFilePerms)
 		if err != nil {
+			mb.fs.dios.release()
 			if os.IsNotExist(err) {
 				return nil
 			}
@@ -8483,16 +8559,35 @@ func (mb *msgBlock) syncFile() error {
 		didOpen = true
 	}
 	if err := fd.Sync(); err != nil {
+		// On Linux, a failed fsync clears PG_dirty while keeping unsynced bytes
+		// in the page cache. Truncate back to the last confirmed synced offset
+		// so a restart cannot trust phantom page-cache data that vanishes on power loss.
+		rollback := mb.fs.syncAlways.Load() || mb.fs.syncOnFlush.Load()
+		if rollback && mb.syncedWp >= 0 {
+			_ = fd.Truncate(mb.syncedWp)
+			_ = fd.Sync()
+		}
 		// Close fd if we opened it, but ignore its error since sync takes precedence.
 		if didOpen {
 			_ = fd.Close()
 		}
+		mb.fs.dios.release()
+		if rollback {
+			mb.needSync = true
+			mb.werr = err
+			_ = mb.dirtyCloseWithRemove(false)
+		}
 		return err
 	}
-	if didOpen {
-		return fd.Close()
+	if fi, err := fd.Stat(); err == nil {
+		mb.syncedWp = fi.Size()
 	}
-	return nil
+	var closeErr error
+	if didOpen {
+		closeErr = fd.Close()
+	}
+	mb.fs.dios.release()
+	return closeErr
 }
 
 // Sync msg and index files as needed. This is called from a timer.
@@ -9074,8 +9169,30 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 		return nil, err
 	}
 
-	wp := int64(mb.cache.wp)
+	startWp := int64(mb.cache.wp)
+	wp := startWp
 	lob := len(buf)
+
+	rollbackFailedWrite := func(werr error) (*LostStreamData, error) {
+		if (mb.fs.syncAlways.Load() || mb.fs.syncOnFlush.Load()) && mb.mfd != nil {
+			// Discard unsynced tail bytes from the OS page cache so a restart
+			// after EIO/ENOSPC cannot trust phantom pages whose dirty bits were
+			// cleared by a failed fsync.
+			truncWp := min(mb.syncedWp, startWp)
+			if truncWp < 0 {
+				truncWp = 0
+			}
+			mb.fs.dios.acquire()
+			_ = mb.mfd.Truncate(truncWp)
+			_ = mb.mfd.Sync()
+			mb.fs.dios.release()
+		}
+		// Ignore the errors here, we'll try reloading just to figure out and return the lost data if we can.
+		_ = mb.dirtyCloseWithRemove(false)
+		ld, _, _ := mb.rebuildStateLocked()
+		mb.werr = werr
+		return ld, werr
+	}
 
 	// TODO(dlc) - Normally we would not hold the lock across I/O so we can improve performance.
 	// We will hold to stabilize the code base, as we have had a few anomalies with partial cache errors
@@ -9102,10 +9219,7 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 	for lbb := lob; lbb > 0; lbb = len(buf) {
 		n, err := mb.writeAt(buf, wp)
 		if err != nil {
-			// Ignore the errors here, we'll try reloading just to figure out and return the lost data if we can.
-			_ = mb.dirtyCloseWithRemove(false)
-			ld, _, _ := mb.rebuildStateLocked()
-			mb.werr = err
+			ld, err := rollbackFailedWrite(err)
 			assert.Unreachable("Filestore msg block encountered flush error", map[string]any{
 				"name":     mb.fs.cfg.Name,
 				"mb.index": mb.index,
@@ -9130,15 +9244,16 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 	// Check if we are in sync always mode.
 	if mb.fs.syncAlways.Load() {
 		if err = mb.mfd.Sync(); err != nil {
-			mb.werr = err
+			ld, err := rollbackFailedWrite(err)
 			assert.Unreachable("Filestore msg block encountered sync error", map[string]any{
 				"name":     mb.fs.cfg.Name,
 				"mb.index": mb.index,
 				"err":      err,
 				"stack":    string(debug.Stack()),
 			})
-			return nil, err
+			return ld, err
 		}
+		mb.syncedWp = wp
 	} else {
 		mb.needSync = true
 	}

@@ -4759,8 +4759,11 @@ func (js *jetStream) monitorStream(mset *stream, sa *streamAssignment, sendSnaps
 					// Not reset, the entry is skipped, so the log can still drain without it being applied.
 					n.Processed(index, 0)
 				} else if isOutOfSpaceErr(err) {
-					// If applicable this will tear all of this down, but don't assume so and return.
+					// Stop applying further entries while JetStream shuts down.
+					mset.setWriteErr(err)
 					s.handleOutOfSpace(mset)
+					aq.recycle(&ces)
+					return false
 				} else {
 					// Encountered an unexpected error, can't continue.
 					mset.setWriteErr(err)
