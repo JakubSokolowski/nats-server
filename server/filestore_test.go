@@ -18457,6 +18457,69 @@ func TestFileStoreSyncsNewBlockWithSyncAlways(t *testing.T) {
 	})
 }
 
+func TestFileStoreRewritesLastBlockOnRecoveryWithSyncAlways(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		for _, test := range []struct {
+			title       string
+			syncAlways  bool
+			syncOnFlush bool
+			removeIndex bool
+		}{
+			{title: "NoSync"},
+			{title: "SyncAlways", syncAlways: true},
+			{title: "SyncAlwaysRebuild", syncAlways: true, removeIndex: true},
+			{title: "SyncOnFlush", syncAlways: true, syncOnFlush: true},
+		} {
+			t.Run(test.title, func(t *testing.T) {
+				fcfg := fcfg
+				fcfg.StoreDir = t.TempDir()
+				fcfg.BlockSize, fcfg.SyncAlways, fcfg.SyncOnFlush = 256, test.syncAlways, test.syncOnFlush
+				cfg := StreamConfig{Name: "zzz", Subjects: []string{"foo"}, Storage: FileStorage}
+				created := time.Now()
+				fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				defer func() { fs.Stop() }()
+
+				const msgs = 20
+				for range msgs {
+					_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+					require_NoError(t, err)
+				}
+				fs.mu.RLock()
+				lmb := fs.lmb.mfn
+				fs.mu.RUnlock()
+				require_NoError(t, fs.Stop())
+				if test.removeIndex {
+					require_NoError(t, os.Remove(filepath.Join(fcfg.StoreDir, msgDir, streamStreamStateFile)))
+				}
+
+				// Keep the original open, so the file system can't reuse it for the copy.
+				orig, err := os.Open(lmb)
+				require_NoError(t, err)
+				defer orig.Close()
+				before, err := orig.Stat()
+				require_NoError(t, err)
+
+				fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+				require_NoError(t, err)
+				after, err := os.Stat(lmb)
+				require_NoError(t, err)
+				require_Equal(t, os.SameFile(before, after), !test.syncAlways)
+				require_Equal(t, before.Size(), after.Size())
+
+				// The copy must be readable and writable.
+				_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+				require_NoError(t, err)
+				for seq := uint64(1); seq <= msgs+1; seq++ {
+					sm, err := fs.LoadMsg(seq, nil)
+					require_NoError(t, err)
+					require_Equal(t, string(sm.msg), "hello")
+				}
+			})
+		}
+	})
+}
+
 // Must be run with -race.
 func TestFileStoreStoreRawMsgTTLsRace(t *testing.T) {
 	sd := t.TempDir()

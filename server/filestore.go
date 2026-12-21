@@ -545,6 +545,10 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 		}
 
 		fs.mu.Lock()
+		if err := fs.rewriteLastRecoveredBlock(); err != nil {
+			fs.mu.Unlock()
+			return nil, err
+		}
 		// Check if our prior state remembers a last sequence past where we can see.
 		// Unless we're async flushing, in which case this can happen if some blocks weren't flushed.
 		if prior.LastSeq > fs.state.LastSeq && !fs.fcfg.AsyncFlush {
@@ -564,6 +568,13 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 		// Since we recovered here, make sure to kick ourselves to write out our stream state.
 		fs.dirty++
 		fs.mu.Unlock()
+	} else {
+		fs.mu.Lock()
+		err = fs.rewriteLastRecoveredBlock()
+		fs.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Lock during the remainder of the recovery.
@@ -669,6 +680,45 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 	go fs.flushStreamStateLoop(fs.qch, fs.fsld)
 
 	return fs, nil
+}
+
+// rewriteLastRecoveredBlock replaces the last block containing data with a synced copy of itself.
+// If we restarted after a failed sync, what we recovered may only exist in the page cache. The kernel
+// doesn't write those pages again, and a later sync of the same file succeeds without them. A write or
+// sync error stops all further writes, so only the last block can be affected.
+// Only needed if writes are synced, as otherwise we don't promise the block is on disk.
+// Lock should be held.
+func (fs *fileStore) rewriteLastRecoveredBlock() error {
+	if !fs.syncAlways.Load() && !fs.syncOnFlush.Load() {
+		return nil
+	}
+	for i := len(fs.blks) - 1; i >= 0; i-- {
+		if rewritten, err := fs.blks[i].rewriteSynced(); rewritten || err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rewriteSynced replaces the block file with a synced copy, returns false if there was nothing to copy.
+func (mb *msgBlock) rewriteSynced() (bool, error) {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+
+	if err := mb.closeFDsLocked(); err != nil {
+		return false, err
+	}
+	// Copied as is, so this preserves any compression and encryption.
+	mb.fs.dios.acquire()
+	buf, err := os.ReadFile(mb.mfn)
+	mb.fs.dios.release()
+	if err != nil {
+		return false, err
+	}
+	if len(buf) == 0 {
+		return false, nil
+	}
+	return true, writeAtomicallyWithTemp(mb.fs.dios, mb.mfn+blkTmpSuffix, mb.mfn, buf, defaultFilePerms, true)
 }
 
 // Lock all existing message blocks.
