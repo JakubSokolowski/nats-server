@@ -547,8 +547,9 @@ func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, crea
 
 		fs.mu.Lock()
 		// Check if our prior state remembers a last sequence past where we can see.
-		// Unless we're async flushing, in which case this can happen if some blocks weren't flushed.
-		if prior.LastSeq > fs.state.LastSeq && !fs.fcfg.AsyncFlush {
+		// Unless we're async flushing or sync-on-flush, in which case this can happen
+		// if some blocks weren't flushed/synced before a crash and will be replayed from Raft.
+		if prior.LastSeq > fs.state.LastSeq && !fs.fcfg.AsyncFlush && !fs.fcfg.SyncOnFlush {
 			if mb, err := fs.newMsgBlockForWrite(); err != nil {
 				fs.mu.Unlock()
 				return nil, err

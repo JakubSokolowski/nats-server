@@ -19642,3 +19642,68 @@ func TestFileStoreLogBackedFollowsWriteMode(t *testing.T) {
 		})
 	})
 }
+
+func TestFileStoreSyncOnFlushRecoverDoesNotFabricateTombstone(t *testing.T) {
+	storeDir := t.TempDir()
+	cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: FileStorage, Replicas: 3}
+	fcfg := FileStoreConfig{StoreDir: storeDir, SyncAlways: true, SyncOnFlush: true}
+
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	for i := 0; i < 10; i++ {
+		_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+		require_NoError(t, err)
+	}
+	fs.forceWriteFullState()
+	require_NoError(t, fs.Stop())
+
+	// Simulate power loss dropping unsynced 1.blk while index.db survives with LastSeq=10.
+	blkFile := filepath.Join(storeDir, msgDir, "1.blk")
+	require_NoError(t, os.Truncate(blkFile, 0))
+
+	fs2, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs2.Stop()
+
+	state := fs2.State()
+	require_Equal(t, state.Msgs, uint64(0))
+	require_Equal(t, state.FirstSeq, uint64(0))
+	require_Equal(t, state.LastSeq, uint64(0))
+}
+
+func TestFileStoreSyncAlwaysRollbackOnFlushError(t *testing.T) {
+	storeDir := t.TempDir()
+	cfg := StreamConfig{Name: "TEST", Subjects: []string{"foo"}, Storage: FileStorage}
+	fcfg := FileStoreConfig{StoreDir: storeDir, SyncAlways: true}
+
+	fs, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	for i := 0; i < 3; i++ {
+		_, _, err = fs.StoreMsg("foo", nil, []byte("hello"), 0)
+		require_NoError(t, err)
+	}
+
+	fs.mu.RLock()
+	lmb := fs.lmb
+	fs.mu.RUnlock()
+	lmb.mu.Lock()
+	syncedWp := lmb.syncedWp
+	lmb.mockWriteErr = true
+	lmb.mu.Unlock()
+	require_True(t, syncedWp > 0)
+
+	_, _, err = fs.StoreMsg("foo", nil, []byte("should-fail"), 0)
+	require_Error(t, err)
+
+	fi, err := os.Stat(filepath.Join(storeDir, msgDir, "1.blk"))
+	require_NoError(t, err)
+	require_Equal(t, fi.Size(), syncedWp)
+	require_NoError(t, fs.Stop())
+
+	fs2, err := newFileStore(fcfg, cfg)
+	require_NoError(t, err)
+	defer fs2.Stop()
+	state := fs2.State()
+	require_Equal(t, state.Msgs, uint64(3))
+	require_Equal(t, state.LastSeq, uint64(3))
+}
