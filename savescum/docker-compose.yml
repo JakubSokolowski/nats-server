@@ -3,8 +3,8 @@ name: nats-jetstream-hunt
 services:
   nats1:
     build:
-      context: ./nats
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: savescum/nats/Dockerfile
     command: ["-c", "/etc/nats/nats1.conf"]
     volumes:
       - nats1_data:/data
@@ -14,8 +14,8 @@ services:
 
   nats2:
     build:
-      context: ./nats
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: savescum/nats/Dockerfile
     command: ["-c", "/etc/nats/nats2.conf"]
     depends_on:
       nats1:
@@ -25,8 +25,8 @@ services:
 
   nats3:
     build:
-      context: ./nats
-      dockerfile: Dockerfile
+      context: ..
+      dockerfile: savescum/nats/Dockerfile
     command: ["-c", "/etc/nats/nats3.conf"]
     depends_on:
       nats1:

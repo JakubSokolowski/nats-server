@@ -1,0 +1,9 @@
+.git
+.github
+doc
+docker
+logos
+scripts
+test
+savescum/driver
+**/*_test.go
