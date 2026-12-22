@@ -279,8 +279,9 @@ type msgBlock struct {
 	ttls        uint64 // How many msgs have TTLs?
 	schedules   uint64 // How many msgs have schedules?
 
-	// Used to mock write failures.
+	// Used to mock write and sync failures.
 	mockWriteErr bool
+	mockSyncErr  bool
 }
 
 // Write through caching layer that is also used on loading messages.
@@ -9052,6 +9053,19 @@ func (mb *msgBlock) writeAt(buf []byte, woff int64) (int, error) {
 	return n, err
 }
 
+// syncMfd syncs the message block file to stable storage.
+// mb.mfd should not be nil.
+// Lock should held.
+func (mb *msgBlock) syncMfd() error {
+	// Used to mock sync failures.
+	if mb.mockSyncErr {
+		// Reset on trip.
+		mb.mockSyncErr = false
+		return errors.New("mock sync error")
+	}
+	return mb.mfd.Sync()
+}
+
 // flushPendingMsgsLocked writes out any messages for this message block.
 // Lock should be held.
 func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
@@ -9098,6 +9112,10 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 		buf = dst
 	}
 
+	// Offset where this flush starts writing. With sync always every earlier
+	// flush was synced, so everything before it is on stable storage.
+	swp := wp
+
 	// Append new data to the message block file.
 	for lbb := lob; lbb > 0; lbb = len(buf) {
 		n, err := mb.writeAt(buf, wp)
@@ -9129,7 +9147,18 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 
 	// Check if we are in sync always mode.
 	if mb.fs.syncAlways.Load() {
-		if err = mb.mfd.Sync(); err != nil {
+		if err = mb.syncMfd(); err != nil {
+			// The bytes we just wrote may never reach stable storage, but they stay
+			// readable through the page cache, and a later sync that succeeds does not
+			// cover them again. If we kept them, a restart would recover them as valid,
+			// append synced records behind them, and a power loss could later turn them
+			// into a hole that hides everything written after it.
+			// Cut them from the file so only synced data remains, and report them lost.
+			if terr := mb.mfd.Truncate(swp); terr != nil {
+				mb.fs.warn("Failed to truncate msg block %d after sync error: %v", mb.index, terr)
+			}
+			_ = mb.dirtyCloseWithRemove(false)
+			ld, _, _ := mb.rebuildStateLocked()
 			mb.werr = err
 			assert.Unreachable("Filestore msg block encountered sync error", map[string]any{
 				"name":     mb.fs.cfg.Name,
@@ -9137,7 +9166,7 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 				"err":      err,
 				"stack":    string(debug.Stack()),
 			})
-			return nil, err
+			return ld, err
 		}
 	} else {
 		mb.needSync = true

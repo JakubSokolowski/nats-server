@@ -5245,6 +5245,62 @@ func TestFileStoreFilteredFirstMatchingBug(t *testing.T) {
 	})
 }
 
+// A failed sync with SyncAlways must not leave the unsynced bytes in the block.
+// They stay readable through the page cache, so a restart would recover them and
+// append synced records behind them, while a power loss could still drop them.
+func TestFileStoreSyncAlwaysSyncErrorDropsUnsyncedData(t *testing.T) {
+	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
+		fcfg.SyncAlways = true
+		cfg := StreamConfig{Name: "WAL", Storage: FileStorage}
+		created := time.Now()
+		fs, err := newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		for _, msg := range []string{"A", "B", "C"} {
+			_, _, err = fs.StoreMsg(_EMPTY_, nil, []byte(msg), 0)
+			require_NoError(t, err)
+		}
+
+		fs.mu.RLock()
+		mb := fs.lmb
+		fs.mu.RUnlock()
+		mb.mu.Lock()
+		mb.mockSyncErr = true
+		mb.mu.Unlock()
+
+		_, _, err = fs.StoreMsg(_EMPTY_, nil, []byte("D"), 0)
+		require_Error(t, err, errors.New("mock sync error"))
+		fs.Stop()
+
+		// After a restart only the synced messages may come back.
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+
+		state := fs.State()
+		require_Equal(t, state.Msgs, 3)
+		require_Equal(t, state.LastSeq, 3)
+		_, err = fs.LoadMsg(4, nil)
+		require_Error(t, err)
+
+		// New writes continue right after the synced data.
+		seq, _, err := fs.StoreMsg(_EMPTY_, nil, []byte("E"), 0)
+		require_NoError(t, err)
+		require_Equal(t, seq, 4)
+		fs.Stop()
+
+		fs, err = newFileStoreWithCreated(fcfg, cfg, created, prf(&fcfg), nil)
+		require_NoError(t, err)
+		defer fs.Stop()
+		for seq, want := range []string{"A", "B", "C", "E"} {
+			sm, err := fs.LoadMsg(uint64(seq+1), nil)
+			require_NoError(t, err)
+			require_Equal(t, string(sm.msg), want)
+		}
+	})
+}
+
 func TestFileStoreOutOfSpaceRebuildState(t *testing.T) {
 	testFileStoreAllPermutations(t, func(t *testing.T, fcfg FileStoreConfig) {
 		cfg := StreamConfig{Name: "zzz", Subjects: []string{"*"}, Storage: FileStorage}
